@@ -960,13 +960,13 @@ function Dashboard() {
                       </Paper>
                     </Grid>
                     
-                    {analytics.pastFeedback.length > 0 && (
+                    {(analytics.pastFeedback || []).length > 0 && (
                       <Grid size={12}>
                         <Paper sx={{ p: 2, backgroundColor: "#f3e5f5" }}>
                           <Typography variant="h6" gutterBottom>
                             📚 Past Interview History
                           </Typography>
-                          {analytics.pastFeedback.map((interview, idx) => (
+                          {(analytics.pastFeedback || []).map((interview, idx) => (
                             <Card key={idx} sx={{ mb: 2, cursor: "pointer" }} onClick={() => setSelectedInterview(interview)}>
                               <CardContent>
                                 <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -1055,7 +1055,7 @@ function Dashboard() {
                 <Typography variant="h6" gutterBottom>
                   💬 Interview Conversation
                 </Typography>
-                {selectedInterview.questions?.map((question, idx) => (
+                {(selectedInterview?.questions || []).map((question, idx) => (
                   <Box key={idx} sx={{ mb: 3 }}>
                     <Paper sx={{ p: 2, backgroundColor: "#e3f2fd", mb: 1 }}>
                       <Typography variant="subtitle2" color="primary">
