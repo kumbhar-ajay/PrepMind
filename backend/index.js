@@ -14,25 +14,139 @@ admin.initializeApp({
 });
 const db = getFirestore();
 
-// Set Ollama model name
-const MODEL_NAME = "phi3"; // Using Phi-3 model
+// Set Ollama model name and host via environment so you can point to a GPU-enabled server
+const MODEL_NAME = process.env.MODEL_NAME || "phi3"; // default Phi-3 model
+const OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
 
-// Create Ollama client
-const ollama = new Ollama({ host: 'http://127.0.0.1:11434' });
+// Create Ollama client (host configurable)
+const ollama = new Ollama({ host: OLLAMA_HOST });
+// Hosted fallback config (set these in .env if you want a hosted model fallback)
+const HOSTED_AI_ENDPOINT = process.env.HOSTED_AI_ENDPOINT || '';
+const HOSTED_API_KEY = process.env.HOSTED_API_KEY || '';
+let useHostedFallback = false; // switched to true at startup if local Ollama is not GPU-capable
 
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+// Limit JSON body size to avoid memory spikes on low-RAM machines
+app.use(express.json({ limit: '200kb' }));
 
-const upload = multer({ dest: "uploads/" });
+// GPU detection (basic): macOS: use system_profiler to look for GPU; Linux: check for /proc/driver/nvidia
+const os = require('os');
+const { execSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+function hasGpuAvailable() {
+  try {
+    const platform = os.platform();
+    if (platform === 'darwin') {
+      const out = execSync('system_profiler SPDisplaysDataType -detailLevel mini').toString();
+      return /AMD|Radeon|NVIDIA|Intel/i.test(out);
+    } else if (platform === 'linux') {
+      // Check for nvidia driver or radeontop availability
+      if (require('fs').existsSync('/proc/driver/nvidia')) return true;
+      const lspci = execSync('lspci -nnk | grep -i vga || true').toString();
+      return /AMD|Radeon|NVIDIA|NVIDIA/i.test(lspci);
+    } else if (platform === 'win32') {
+      const out = execSync('wmic path win32_VideoController get name').toString();
+      return /AMD|Radeon|NVIDIA|Intel/i.test(out);
+    }
+  } catch (e) {
+    // If detection fails, assume no GPU
+    return false;
+  }
+  return false;
+}
+
+// Startup check: if OLLAMA_HOST is local and no GPU present, warn and enable hosted fallback if configured
+const localHosts = ['http://127.0.0.1:11434', 'http://localhost:11434', '127.0.0.1:11434', 'localhost:11434'];
+const runningOnLocalOllama = localHosts.includes(OLLAMA_HOST);
+const gpuAvailable = hasGpuAvailable();
+if (runningOnLocalOllama && !gpuAvailable) {
+  console.warn(`Warning: OLLAMA_HOST is local (${OLLAMA_HOST}) but no GPU was detected on this machine.`);
+  if (HOSTED_AI_ENDPOINT && HOSTED_API_KEY) {
+    console.warn('A hosted AI fallback is configured and will be used for heavy model calls.');
+    useHostedFallback = true;
+  } else {
+    console.warn('No hosted fallback configured. Model calls will run on CPU locally which may be slow.');
+  }
+}
+
+// Accept only PDF uploads and limit file size to 2MB to reduce processing time
+const upload = multer({ 
+  dest: "uploads/",
+  limits: { fileSize: 2 * 1024 * 1024 }, // 2 MB
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'application/pdf') cb(null, true);
+    else cb(new Error('Only PDF files are allowed'));
+  }
+});
+
+// Simple concurrency limiter for Ollama calls to avoid CPU spikes
+let ollamaBusy = false;
+const withOllama = async (fn) => {
+  while (ollamaBusy) {
+    await new Promise(r => setTimeout(r, 200));
+  }
+  try {
+    ollamaBusy = true;
+    return await fn();
+  } finally {
+    ollamaBusy = false;
+  }
+};
+
+// Hosted fallback caller (expects HOSTED_AI_ENDPOINT to accept {model, messages} and return {message: {content}} )
+const fetch = require('node-fetch');
+async function callHostedModel({ model, messages }) {
+  if (!HOSTED_AI_ENDPOINT || !HOSTED_API_KEY) throw new Error('Hosted model not configured');
+  const resp = await fetch(HOSTED_AI_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${HOSTED_API_KEY}`
+    },
+    body: JSON.stringify({ model, messages })
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`Hosted model error: ${resp.status} ${txt}`);
+  }
+  const data = await resp.json();
+  // Normalize to ollama.chat-like response
+  return { message: { content: data.output || data.message?.content || data.content || '' } };
+}
+
+// Wrapper to use hosted fallback when flagged
+async function runModelCall({ model, messages }) {
+  // Prefer hosted fallback if explicitly enabled
+  if (useHostedFallback) {
+    return await callHostedModel({ model, messages });
+  }
+  // Try local Ollama first; if it fails and hosted fallback is configured, use it
+  try {
+    return await ollama.chat({ model, messages });
+  } catch (localErr) {
+    console.error('Local Ollama call failed:', localErr.message || localErr);
+    if (HOSTED_AI_ENDPOINT && HOSTED_API_KEY) {
+      console.warn('Falling back to hosted model due to local Ollama error');
+      return await callHostedModel({ model, messages });
+    }
+    throw localErr;
+  }
+}
 
 app.post("/api/uploadResume", upload.single("resume"), async (req, res) => {
   try {
     const filePath = req.file.path;
     const fileBuffer = require("fs").readFileSync(filePath);
     const pdfData = await pdfParse(fileBuffer);
-    const resumeText = pdfData.text;
+    // Truncate resume text to reduce model input size on low-resource machines
+    let resumeText = pdfData.text || '';
+    const MAX_RESUME_CHARS = parseInt(process.env.MAX_RESUME_CHARS || '3000', 10);
+    if (resumeText.length > MAX_RESUME_CHARS) {
+      resumeText = resumeText.slice(0, MAX_RESUME_CHARS) + '\n\n[TRUNCATED]';
+    }
     
     // Use Ollama Phi-3 to analyze and summarize the resume
     const prompt = `
@@ -45,16 +159,18 @@ app.post("/api/uploadResume", upload.single("resume"), async (req, res) => {
     Provide a summary in 3-4 paragraphs.
     `;
     
-    const ollamaResponse = await ollama.chat({
+    const ollamaResponse = await withOllama(() => runModelCall({
        model: MODEL_NAME,
        messages: [{ role: 'user', content: prompt }]
-     });
+     }));
      
      const summary = ollamaResponse.message.content;
-    
+
     // Save summary to Firestore (optional: associate with user)
     // await db.collection("resumes").add({ summary, uploadedAt: new Date() });
 
+  // Clean up uploaded file to save disk
+  try { require('fs').unlinkSync(filePath); } catch(e){}
     res.json({ summary });
   } catch (err) {
     console.error("Resume parsing error:", err);
@@ -64,94 +180,111 @@ app.post("/api/uploadResume", upload.single("resume"), async (req, res) => {
 
 app.post("/api/generateQuestions", async (req, res) => {
   try {
-    const { resumeSummary, role, interviewType, duration } = req.body;
+    let { resumeSummary, role, interviewType, duration } = req.body;
+    // Truncate resumeSummary to limit tokens sent to model
+    const MAX_SUMMARY_CHARS = parseInt(process.env.MAX_SUMMARY_CHARS || '2000', 10);
+    if (resumeSummary && resumeSummary.length > MAX_SUMMARY_CHARS) {
+      resumeSummary = resumeSummary.slice(0, MAX_SUMMARY_CHARS) + '\n\n[TRUNCATED]';
+    }
 
-    // Calculate number of questions based on duration (approx. 2-3 min per question)
-    const numQuestions = Math.max(Math.ceil(duration / 3), 3); // At least 3 questions
+  // Always generate 8 questions for a 10-minute interview: 4 resume-based, 4 role-based
+  const numQuestions = 8;
+  // Create a prompt for Ollama to generate interview questions
+  const prompt = `
+  You are an expert interviewer for ${role} positions. Based on the following resume summary, generate 8 interview questions for a 10-minute interview:
+  - The first 4 questions should be based on the candidate's resume and experience.
+  - The next 4 questions should be based on the job role (${role}) and general expectations for this position.
     
-    // Create a prompt for Ollama to generate interview questions
-    const prompt = `
-    You are an expert interviewer for ${role} positions. Based on the following resume summary, 
-    generate ${numQuestions} relevant ${interviewType} interview questions.
+  RESUME SUMMARY:
+  ${resumeSummary}
     
-    RESUME SUMMARY:
-    ${resumeSummary}
+  JOB ROLE: ${role}
+  INTERVIEW TYPE: ${interviewType}
+  DURATION: ${duration} minutes
     
-    JOB ROLE: ${role}
-    INTERVIEW TYPE: ${interviewType}
-    DURATION: ${duration} minutes
+  Format your response as a JSON array of strings, with each string being a question. Example format: ["Resume Q1?", "Resume Q2?", "Resume Q3?", "Resume Q4?", "Role Q1?", "Role Q2?", "Role Q3?", "Role Q4?"]
+  `;
     
-    Generate exactly ${numQuestions} questions that are specific to the candidate's experience and the ${role} position.
-    The questions should be detailed enough that each takes approximately 2-3 minutes to answer thoroughly.
-    Format your response as a JSON array of strings, with each string being a question.
-    Example format: ["Question 1?", "Question 2?", "Question 3?"]
-    `;
-    
-    const ollamaResponse = await ollama.chat({
+    const ollamaResponse = await withOllama(() => runModelCall({
       model: MODEL_NAME,
       messages: [{ role: 'user', content: prompt }]
-    });
+    }));
     
     // Parse the response to extract questions
-    let questions = [];
+  let questions = [];
     try {
       // Try to parse as JSON
       const responseText = ollamaResponse.message.content.trim();
       // Find JSON array in the response (it might be embedded in other text)
       const jsonMatch = responseText.match(/\[.*\]/s);
       
-      if (jsonMatch) {
-        questions = JSON.parse(jsonMatch[0]);
-      } else {
-        // Fallback: Split by newlines and clean up
-        questions = responseText
-          .split('\n')
-          .filter(line => line.trim().endsWith('?'))
-          .map(line => line.trim());
-      }
+        if (jsonMatch) {
+          // Remove unwanted leading/trailing backticks, quotes, or spaces
+          let cleanJson = jsonMatch[0].replace(/^[`"' ]+|[`"' ]+$/g, "");
+          try {
+            questions = JSON.parse(cleanJson);
+          } catch (jsonErr) {
+            // Fallback: extract lines ending with '?'
+            questions = cleanJson
+              .split('\n')
+              .map(line => line.trim())
+              .filter(line => line.endsWith('?'));
+          }
+        } else {
+          // Fallback: Split by newlines and clean up
+          questions = responseText
+            .split('\n')
+            .filter(line => line.trim().endsWith('?'))
+            .map(line => line.trim());
+        }
     } catch (parseError) {
       console.error("Error parsing questions:", parseError);
       // Fallback questions if parsing fails
-      if (interviewType === "Technical") {
-        questions = [
-          `Explain your experience with ${role}.`,
-          `Describe a technical challenge you faced and how you solved it.`,
-          `What are the key technologies mentioned in your resume?`,
-          `How would you approach a new project as a ${role}?`,
-        ];
-      } else if (interviewType === "HR") {
-        questions = [
-          "Tell me about yourself.",
-          "Where do you see yourself in five years?",
-          "Why do you want to join this company?",
-          "How do you handle stress and pressure?",
-        ];
-      }
+  if (interviewType === "Technical") {
+    questions = [
+      `Explain your experience with ${role}.`,
+      `Describe a technical challenge you faced and how you solved it.`,
+      `What are the key technologies mentioned in your resume?`,
+      `How would you approach a new project as a ${role}?`,
+    ];
+  } else if (interviewType === "HR") {
+    questions = [
+      "Tell me about yourself.",
+      "Where do you see yourself in five years?",
+      "Why do you want to join this company?",
+      "How do you handle stress and pressure?",
+    ];
+  }
     }
     
-    // Ensure we have the right number of questions based on duration
-    // Using the same numQuestions variable that was declared earlier
-    
-    // If we don't have enough questions, add some generic ones
+    // Ensure we have exactly 8 questions
     if (questions.length < numQuestions) {
-      const genericQuestions = [
-        `Tell me about your experience with ${role}.`,
-        `What specific skills do you have that make you a good fit for this ${role} position?`,
-        `Describe a challenging project you worked on related to ${role}.`,
-        `How do you stay updated with the latest trends in ${interviewType === "Technical" ? "technology" : "industry"}?`,
-        `What are your career goals related to ${role}?`
+      // Add generic resume-based and role-based questions if needed
+      const resumeGeneric = [
+        `Can you elaborate on a key achievement from your resume?`,
+        `Describe a challenge you overcame in your previous experience.`,
+        `What skills from your resume do you consider most relevant?`,
+        `How has your experience prepared you for this role?`
       ];
-      
-      // Add generic questions until we reach the required number
-      while (questions.length < numQuestions && genericQuestions.length > 0) {
-        questions.push(genericQuestions.shift());
+      const roleGeneric = [
+        `What do you think are the most important skills for a ${role}?`,
+        `How would you approach a new project as a ${role}?`,
+        `Describe your understanding of the responsibilities of a ${role}.`,
+        `What makes you a good fit for the ${role} position?`
+      ];
+      // Fill missing resume-based questions (first 4)
+      while (questions.length < 4 && resumeGeneric.length > 0) {
+        questions.push(resumeGeneric.shift());
+      }
+      // Fill missing role-based questions (next 4)
+      while (questions.length < numQuestions && roleGeneric.length > 0) {
+        questions.push(roleGeneric.shift());
       }
     }
-    
-    // Limit to the calculated number of questions
+    // Limit to 8 questions
     questions = questions.slice(0, numQuestions);
 
-    res.json({ questions });
+  res.json({ questions });
   } catch (err) {
     console.error("Question generation error:", err);
     res.status(500).json({ error: "Failed to generate questions" });
@@ -251,7 +384,8 @@ app.get("/api/userAnalytics", async (req, res) => {
 
 app.post("/api/feedback", async (req, res) => {
   try {
-    const { resumeSummary, interviewForm, questions, userAnswers, feedback, userId } = req.body;
+    const { resumeSummary, interviewForm, questions, userAnswers, feedback, userId, uid } = req.body;
+    const effectiveUserId = userId || uid;
 
     // Create a prompt for Ollama to generate interview feedback with scoring
     const prompt = `
@@ -284,31 +418,13 @@ app.post("/api/feedback", async (req, res) => {
     - behavior: Professional behavior and interpersonal skills
     - overallImpression: Overall impression as a candidate
 
-    Format your response as a JSON object with these fields:
-    {
-      "feedback": "Detailed feedback text with paragraphs...",
-      "strengths": ["Strength 1", "Strength 2", ...],
-      "improvements": ["Improvement 1", "Improvement 2", ...],
-      "recommendations": ["Recommendation 1", "Recommendation 2", ...],
-      "scores": {
-        "technicalKnowledge": 8,
-        "problemSolving": 7,
-        "communication": 8,
-        "experienceRelevance": 9,
-        "industryKnowledge": 7,
-        "culturalFit": 8,
-        "confidence": 7,
-        "presentation": 8,
-        "behavior": 9,
-        "overallImpression": 8
-      }
-    }
+    
     `;
 
-    const ollamaResponse = await ollama.chat({
+    const ollamaResponse = await withOllama(() => runModelCall({
       model: MODEL_NAME,
       messages: [{ role: 'user', content: prompt }]
-    });
+    }));
 
     let feedbackData = {};
     try {
@@ -322,33 +438,31 @@ app.post("/api/feedback", async (req, res) => {
         // If that fails, try to extract JSON using regex
         const jsonMatch = responseText.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
-          // Clean up the JSON string - replace single quotes with double quotes
-          // and ensure property names are double-quoted
-          const cleanedJson = jsonMatch[0]
-            .replace(/(\w+):/g, '"$1":')  // Add quotes to property names
-            .replace(/'/g, '"')           // Replace single quotes with double quotes
-            .replace(/,(\s*[}\]])/g, '$1'); // Remove trailing commas
-
-          feedbackData = JSON.parse(cleanedJson);
+          // Clean up the JSON string
+          let cleanedJson = jsonMatch[0]
+            .replace(/(\w+)\s*:/g, '"$1":') // Quote property names
+            .replace(/'/g, '"')               // Replace single quotes with double quotes
+            .replace(/,(\s*[}\]])/g, '$1')   // Remove trailing commas
+            .replace(/\n/g, ' ')              // Remove newlines
+            .replace(/\r/g, ' ');             // Remove carriage returns
+          try {
+            feedbackData = JSON.parse(cleanedJson);
+          } catch (jsonErr) {
+            // Fallback to text feedback; scoring will be computed heuristically below
+            feedbackData = {
+              feedback: responseText,
+              strengths: [],
+              improvements: [],
+              recommendations: []
+            };
+          }
         } else {
-          // If not JSON, use the raw text as feedback
+          // If not JSON, use the raw text as feedback (scores computed later)
           feedbackData = {
             feedback: responseText,
             strengths: [],
             improvements: [],
-            recommendations: [],
-            scores: {
-              technicalKnowledge: 5,
-              problemSolving: 5,
-              communication: 5,
-              experienceRelevance: 5,
-              industryKnowledge: 5,
-              culturalFit: 5,
-              confidence: 5,
-              presentation: 5,
-              behavior: 5,
-              overallImpression: 5
-            }
+            recommendations: []
           };
         }
       }
@@ -358,27 +472,118 @@ app.post("/api/feedback", async (req, res) => {
         feedback: ollamaResponse.message.content,
         strengths: [],
         improvements: [],
-        recommendations: [],
-        scores: {
-          technicalKnowledge: 5,
-          problemSolving: 5,
-          communication: 5,
-          experienceRelevance: 5,
-          industryKnowledge: 5,
-          culturalFit: 5,
-          confidence: 5,
-          presentation: 5,
-          behavior: 5,
-          overallImpression: 5
-        }
+        recommendations: []
       };
     }
 
+    // Heuristic scoring if missing or incomplete (based on answers length, diversity, and presence of keywords)
+    const defaultScores = {
+      technicalKnowledge: 0,
+      problemSolving: 0,
+      communication: 0,
+      experienceRelevance: 0,
+      industryKnowledge: 0,
+      culturalFit: 0,
+      confidence: 0,
+      presentation: 0,
+      behavior: 0,
+      overallImpression: 0
+    };
+    const scores = { ...(feedbackData.scores || {}), ...defaultScores };
+
+    // Compute heuristics only if categories are missing or zero
+    function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+    const answersText = (userAnswers || []).join(' ').toLowerCase();
+    const numAnswers = (userAnswers || []).filter(a => (a||'').trim().length > 0).length;
+    const avgLen = numAnswers ? (userAnswers.reduce((s,a)=>s+((a||'').length),0)/numAnswers) : 0;
+    const hasTechWords = /(react|node|java|spring|python|sql|api|system|architecture|algorithm|data|docker|kubernetes)/i.test(answersText);
+    const hasBehaviorWords = /(team|collaborat|lead|communicat|resolve|conflict|adapt|learn|improv|feedback)/i.test(answersText);
+
+    const lenScore = clamp01(avgLen / 180) * 10; // ~180 chars avg ≈ 10
+    const diversityScore = clamp01(numAnswers / Math.max(questions.length || 1,1)) * 10;
+    const techScore = (hasTechWords ? 8 : 4) + clamp01(avgLen/300)*2;
+    const commScore = clamp01(avgLen / 160) * 8 + 2; // longer, clearer answers => higher
+    const behaviorScore = (hasBehaviorWords ? 7 : 4) + clamp01(numAnswers/ (questions.length||1))*3;
+
+    // Question/Answer relevance-based scoring (0 if skipped or irrelevant)
+    const STOP = new Set(['the','a','an','and','or','if','in','on','at','for','of','to','with','by','is','are','was','were','be','as','that','this','it','from']);
+    function tokens(str){ return (str||'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w && !STOP.has(w)); }
+    function relevance(question, answer){
+      const qTok = tokens(question);
+      const aTok = tokens(answer);
+      if (!answer || /^(skipped|no answer)/i.test(answer.trim())) return 0;
+      if (aTok.length === 0 || qTok.length === 0) return 0;
+      const qSet = new Set(qTok);
+      let overlap = 0;
+      for (const w of aTok){ if (qSet.has(w)) overlap++; }
+      const rel = overlap / Math.max(3, qSet.size); // normalize
+      return clamp01(rel * 2); // scale a bit up
+    }
+    const perItem = (questions||[]).map((q,i)=>({
+      rel: relevance(q, (userAnswers||[])[i]||''),
+      len: ((userAnswers||[])[i]||'').length
+    }));
+    const relAvg = perItem.length ? perItem.reduce((s,x)=>s+x.rel,0)/perItem.length : 0;
+    const answeredRatio = perItem.length ? perItem.filter(x=>x.len>0).length / perItem.length : 0;
+
+    const computed = {
+      technicalKnowledge: Math.round(clamp01((techScore/10*0.5) + relAvg*0.5) * 10),
+      problemSolving: Math.round(clamp01((lenScore/10*0.4) + relAvg*0.6) * 10),
+      communication: Math.round(clamp01((commScore/10*0.6) + answeredRatio*0.4) * 10),
+      experienceRelevance: Math.round(clamp01((hasTechWords?0.7:0.5) * 0.6 + relAvg*0.4) * 10),
+      industryKnowledge: Math.round(clamp01((hasTechWords?0.6:0.4) * 0.5 + answeredRatio*0.5) * 10),
+      culturalFit: Math.round(clamp01((hasBehaviorWords?0.7:0.5) * 0.6 + answeredRatio*0.4) * 10),
+      confidence: Math.round(clamp01((avgLen/200) * 0.6 + answeredRatio*0.4) * 10),
+      presentation: Math.round(clamp01((avgLen/180) * 0.6 + answeredRatio*0.4) * 10),
+      behavior: Math.round(clamp01((behaviorScore/10*0.6) + answeredRatio*0.4) * 10),
+      overallImpression: 0 // fill below
+    };
+
+    // Merge provided scores with computed only when missing or zero
+    Object.keys(computed).forEach(k => {
+      if (!scores[k] || scores[k] <= 0) scores[k] = computed[k];
+    });
+    // Overall impression as weighted mean
+    const categories = [
+      'technicalKnowledge','problemSolving','communication','experienceRelevance','industryKnowledge','culturalFit','confidence','presentation','behavior'
+    ];
+    const overall = Math.round(categories.reduce((s,k)=>s+(scores[k]||0),0) / categories.length);
+    scores.overallImpression = scores.overallImpression && scores.overallImpression>0 ? scores.overallImpression : overall;
+    const totalScore = Math.max(0, Math.min(100, Math.round(categories.reduce((s,k)=>s+(scores[k]||0),0) * (100/(categories.length*10)))));
+
+    feedbackData.scores = scores;
+    feedbackData.totalScore = feedbackData.totalScore || totalScore;
+
+    // Build conversation array
+    const conversation = (questions || []).map((q, i) => ({
+      question: q,
+      answer: (userAnswers && userAnswers[i]) ? userAnswers[i] : ''
+    }));
+
+    // Persist feedback JSON to disk per interview
+    const outDir = path.join(process.cwd(), 'feedback');
+    try { if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true }); } catch(e){}
+    const fileId = `${(effectiveUserId||'anon')}-${Date.now()}.json`;
+    const outPath = path.join(outDir, fileId);
+    try {
+      fs.writeFileSync(outPath, JSON.stringify({
+        userId: effectiveUserId,
+        role: interviewForm.role,
+        interviewType: interviewForm.interviewType,
+        duration: interviewForm.duration,
+        resumeSummary,
+        conversation,
+        feedback: feedbackData
+      }, null, 2));
+    } catch(e) {
+      console.warn('Could not write feedback file:', e.message);
+    }
+
     // Store feedback and conversation history in Firebase
-    if (userId) {
+    if (effectiveUserId) {
       try {
         const interviewData = {
-          userId,
+          userId: effectiveUserId,
           timestamp: new Date(),
           resumeSummary,
           role: interviewForm.role,
@@ -386,8 +591,11 @@ app.post("/api/feedback", async (req, res) => {
           duration: interviewForm.duration,
           questions,
           userAnswers,
+          conversation,
           feedback: feedbackData,
-          scores: feedbackData.scores || {}
+          scores: feedbackData.scores || {},
+          totalScore: feedbackData.totalScore || 0,
+          feedbackFile: outPath
         };
 
         // Add to Firestore
@@ -397,12 +605,15 @@ app.post("/api/feedback", async (req, res) => {
       }
     }
 
-    res.json({
+  res.json({
       aiFeedback: feedbackData.feedback,
+      detailedAnalysis: feedbackData.feedback,
       strengths: feedbackData.strengths || [],
       improvements: feedbackData.improvements || [],
       recommendations: feedbackData.recommendations || [],
-      scores: feedbackData.scores || {}
+      scores: feedbackData.scores || {},
+      totalScore: feedbackData.totalScore || 0,
+      conversation
     });
   } catch (err) {
     console.error("Feedback generation error:", err);

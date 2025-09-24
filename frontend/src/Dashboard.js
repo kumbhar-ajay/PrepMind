@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { collection, getDocs, query, where } from "firebase/firestore";
@@ -63,9 +63,20 @@ function Dashboard() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [detailedFeedback, setDetailedFeedback] = useState(null);
   const [selectedInterview, setSelectedInterview] = useState(null);
+  const [historySortKey, setHistorySortKey] = useState("date"); // 'date' | 'score' | 'duration'
+  const [historySortOrder, setHistorySortOrder] = useState("desc"); // 'asc' | 'desc'
+  const [historyFilterRole, setHistoryFilterRole] = useState("");
 
   const synth = window.speechSynthesis;
-  let recognition;
+  const recognitionRef = useRef(null);
+  const lastSpokenRef = useRef(null);
+  const silenceMonitorRef = useRef(null);
+  const answerSubmittedRef = useRef(false);
+  const lastTranscriptRef = useRef("");
+  const recognitionRestartCountRef = useRef(0);
+  const [autoSubmitCountdown, setAutoSubmitCountdown] = useState(0);
+  const silenceTimeoutSeconds = 10; // auto-submit after 10s silence
+  const MAX_RESTARTS = 4; // how many times to auto-restart recognition if the browser stops it
 
   const showSnackbar = (message, severity = "info") => {
     setSnackbar({ open: true, message, severity });
@@ -75,13 +86,8 @@ function Dashboard() {
     setSnackbar({ ...snackbar, open: false });
   };
 
-  if ('webkitSpeechRecognition' in window) {
-    recognition = new window.webkitSpeechRecognition();
-    recognition.continuous = false;
-    recognition.interimResults = false;
-    recognition.lang = 'en-US';
-    recognition.maxAlternatives = 1;
-  }
+  // We create a fresh SpeechRecognition instance each time we start listening
+  // and store it in a ref so we can stop/cleanup reliably.
 
   const speakAIQuestion = (text) => {
     setAiTranscription(text);
@@ -96,56 +102,148 @@ function Dashboard() {
   };
 
   const startAnswering = () => {
+    // Reset submit guard
+    answerSubmittedRef.current = false;
     setQuestionStartTime(Date.now());
     setUserTranscription("");
     setShowManualInput(false);
     setIsListening(true);
-    
-    // Set a timeout for answering (30 seconds)
-    const answerTimeout = setTimeout(() => {
-      if (isListening) {
-        setIsListening(false);
-        setShowManualInput(true);
-        setUserTranscription("Time's up! Please type your answer or click 'Skip Question'.");
-      }
-    }, 30000);
-    
-    if (!recognition) {
+
+    if (!('webkitSpeechRecognition' in window)) {
       setShowManualInput(true);
       setIsListening(false);
-      clearTimeout(answerTimeout);
       return;
     }
-    
-    recognition.start();
-    recognition.onresult = (event) => {
-      clearTimeout(answerTimeout);
-      const transcript = event.results[0][0].transcript;
-      setUserTranscription(transcript);
-      setUserAnswers(prev => [...prev, transcript]);
-      setIsListening(false);
-      
-      // Wait 3 seconds before moving to next question
-      setTimeout(() => {
-        moveToNextQuestion();
-      }, 3000);
+    // Helper to create/start a recognition instance without resetting UX state
+    const createRecognitionInstance = () => {
+      try {
+        recognitionRestartCountRef.current = recognitionRestartCountRef.current || 0;
+        const rec = new window.webkitSpeechRecognition();
+        rec.continuous = true; // keep listening across pauses
+        rec.interimResults = true; // show live transcription
+        rec.lang = 'en-US';
+        rec.maxAlternatives = 1;
+
+        recognitionRef.current = rec;
+        lastSpokenRef.current = Date.now();
+        // reset last transcript for this question
+        lastTranscriptRef.current = "";
+
+        rec.onresult = (event) => {
+          let interim = '';
+          let final = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const r = event.results[i];
+            if (r.isFinal) final += r[0].transcript;
+            else interim += r[0].transcript;
+          }
+          const combined = (final + ' ' + interim).trim();
+          if (combined) {
+            lastTranscriptRef.current = combined;
+            setUserTranscription(combined);
+          }
+          lastSpokenRef.current = Date.now();
+          // reset restart counter on successful speech
+          recognitionRestartCountRef.current = 0;
+        };
+
+        rec.onerror = (event) => {
+          console.log('Speech recognition error:', event.error);
+          if (event.error === 'no-speech' || event.error === 'audio-capture') {
+            setUserTranscription('No speech detected. Please type your answer.');
+          } else if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            setUserTranscription('Microphone access blocked. Please allow microphone or type your answer.');
+          } else {
+            setUserTranscription('Could not recognize speech. Please type your answer.');
+          }
+          setShowManualInput(true);
+          setIsListening(false);
+          if (silenceMonitorRef.current) { clearInterval(silenceMonitorRef.current); }
+          recognitionRef.current = null;
+        };
+
+        rec.onend = () => {
+          // Some browsers stop recognition after short periods of silence.
+          // If we still want to listen, try to restart a few times.
+          recognitionRef.current = null;
+          if (!answerSubmittedRef.current && isListening) {
+            if ((recognitionRestartCountRef.current || 0) < MAX_RESTARTS) {
+              recognitionRestartCountRef.current = (recognitionRestartCountRef.current || 0) + 1;
+              // small delay and restart
+              setTimeout(() => {
+                if (isListening && !answerSubmittedRef.current) {
+                  createRecognitionInstance();
+                  try { if (recognitionRef.current) recognitionRef.current.start(); } catch(e){}
+                }
+              }, 300);
+            } else {
+              // Give up and auto-submit after short grace
+              setTimeout(() => {
+                if (!answerSubmittedRef.current) submitCurrentAnswer();
+              }, 300);
+            }
+          }
+        };
+
+        try { rec.start(); } catch (e) { console.warn('recognition.start failed', e); }
+      } catch (err) {
+        console.warn('SpeechRecognition not available or init failed', err);
+        setShowManualInput(true);
+        setIsListening(false);
+        recognitionRef.current = null;
+      }
     };
-    
-    recognition.onerror = (event) => {
-      clearTimeout(answerTimeout);
-      console.log("Speech recognition error:", event.error);
-      setUserTranscription("Could not recognize speech. Please type your answer.");
-      setShowManualInput(true);
-      setIsListening(false);
-    };
-    
-    recognition.onend = () => {
-      clearTimeout(answerTimeout);
-      setIsListening(false);
-    };
+
+    // create and start recognition
+    recognitionRestartCountRef.current = 0;
+    createRecognitionInstance();
+
+    // Start silence monitor: auto-submit after `silenceTimeoutSeconds` of no new speech
+    if (silenceMonitorRef.current) clearInterval(silenceMonitorRef.current);
+    setAutoSubmitCountdown(silenceTimeoutSeconds);
+    silenceMonitorRef.current = setInterval(() => {
+      if (!lastSpokenRef.current) return;
+      const elapsed = Date.now() - lastSpokenRef.current;
+      const remaining = Math.max(0, Math.ceil((silenceTimeoutSeconds * 1000 - elapsed) / 1000));
+      setAutoSubmitCountdown(remaining);
+      // Trigger auto-submit when countdown reaches zero regardless of `isListening` state.
+      if (elapsed >= silenceTimeoutSeconds * 1000 && !answerSubmittedRef.current) {
+        submitCurrentAnswer();
+      }
+    }, 250);
+  };
+
+  const submitCurrentAnswer = () => {
+    // Prevent double submit
+    if (answerSubmittedRef.current) return;
+    answerSubmittedRef.current = true;
+
+  // Stop recognition and monitors
+  try { if (recognitionRef.current) recognitionRef.current.stop(); } catch(e){}
+  if (silenceMonitorRef.current) { clearInterval(silenceMonitorRef.current); silenceMonitorRef.current = null; }
+  setAutoSubmitCountdown(0);
+
+    setIsListening(false);
+
+  // Prefer the most recent transcript captured in the onresult handler (ref) — this avoids
+  // missing a final result when autosubmit fires before React state updates propagate.
+  const candidate = (lastTranscriptRef.current && lastTranscriptRef.current.trim()) ? lastTranscriptRef.current.trim() : (userTranscription && userTranscription.trim()) ? userTranscription.trim() : "";
+  const answer = candidate || "No answer provided";
+  setUserTranscription(answer);
+  setUserAnswers(prev => [...prev, answer]);
+
+    // move to next question after small delay
+    setTimeout(() => {
+      moveToNextQuestion();
+      answerSubmittedRef.current = false;
+    }, 300);
   };
 
   const moveToNextQuestion = () => {
+        // Clear any leftover countdown/monitors and last transcript
+        if (silenceMonitorRef.current) { clearInterval(silenceMonitorRef.current); silenceMonitorRef.current = null; }
+        setAutoSubmitCountdown(0);
+        lastTranscriptRef.current = "";
         if (currentQuestionIdx + 1 < questions.length) {
           setCurrentQuestionIdx(currentQuestionIdx + 1);
         } else {
@@ -159,22 +257,31 @@ function Dashboard() {
     setUserAnswers(prev => [...prev, "Skipped"]);
     setShowManualInput(false);
     setIsListening(false);
+    try { if (recognitionRef.current) recognitionRef.current.stop(); } catch(e){}
     moveToNextQuestion();
   };
 
   const handleManualAnswerSubmit = (e) => {
     e.preventDefault();
     if (manualAnswer.trim() === "") return;
-    setUserTranscription(manualAnswer);
-    setUserAnswers(prev => [...prev, manualAnswer]);
+    // prevent duplicate submissions
+    if (answerSubmittedRef.current) return;
+    answerSubmittedRef.current = true;
+
+  // stop recognition if running
+  try { if (recognitionRef.current) recognitionRef.current.stop(); } catch(e){}
+
+    setUserTranscription(manualAnswer.trim());
+    setUserAnswers(prev => [...prev, manualAnswer.trim()]);
     setManualAnswer("");
     setShowManualInput(false);
     setIsListening(false);
-    
-    // Wait 3 seconds before moving to next question
+
+    // Move immediately to next question
     setTimeout(() => {
       moveToNextQuestion();
-    }, 3000);
+      answerSubmittedRef.current = false;
+    }, 300);
   };
 
   useEffect(() => {
@@ -188,12 +295,28 @@ function Dashboard() {
     return () => {
       unsubscribe();
       // Cleanup on unmount
-      if (recognition) {
-        recognition.stop();
-      }
+      try { if (recognitionRef.current) recognitionRef.current.stop(); } catch(e){}
       synth.cancel();
+      if (silenceMonitorRef.current) {
+        clearInterval(silenceMonitorRef.current);
+        silenceMonitorRef.current = null;
+      }
     };
   }, []);
+
+  // Accessibility: when opening the details Dialog, ensure any previously focused
+  // element is blurred so that when MUI sets aria-hidden on the background we do
+  // not keep focus inside an aria-hidden tree (this triggers browser accessibility warnings).
+  useEffect(() => {
+    if (selectedInterview) {
+      try {
+        const active = document.activeElement;
+        if (active && typeof active.blur === 'function') active.blur();
+      } catch (e) {
+        // ignore
+      }
+    }
+  }, [selectedInterview]);
 
   const fetchHistory = async (uid) => {
     const q = query(collection(db, "interviewHistory"), where("uid", "==", uid));
@@ -328,9 +451,7 @@ function Dashboard() {
     setInterviewActive(false);
     setIsListening(false);
     setTimerActive(false);
-    if (recognition) {
-      recognition.stop();
-    }
+    try { if (recognitionRef.current) recognitionRef.current.stop(); } catch(e){}
     synth.cancel();
   };
 
@@ -338,12 +459,19 @@ function Dashboard() {
     e.preventDefault();
     setLoading(true);
     try {
+      // Build conversation array [{question, answer}]
+      const conversation = (questions || []).map((q, i) => ({
+        question: q,
+        answer: (userAnswers && userAnswers[i]) ? userAnswers[i] : ""
+      }));
+
       const res = await axios.post("http://localhost:5000/api/feedback", {
         resumeSummary,
         interviewForm,
         questions,
         userAnswers,
         feedback,
+        conversation,
         uid: user.uid
       });
       
@@ -354,7 +482,8 @@ function Dashboard() {
         totalScore: res.data.totalScore,
         strengths: res.data.strengths,
         improvements: res.data.improvements,
-        recommendations: res.data.recommendations
+        recommendations: res.data.recommendations,
+        conversation: res.data.conversation || conversation
       });
       
       setShowFeedbackForm(false);
@@ -629,9 +758,19 @@ function Dashboard() {
                 <Alert severity="info" sx={{ mt: 2, mb: 2 }}>
                   <Box display="flex" alignItems="center">
                     <MicIcon sx={{ mr: 1 }} />
-                    <Typography variant="body1" sx={{ fontWeight: "bold" }}>
-                      Listening... Speak now!
-                    </Typography>
+                    <Box>
+                      <Typography variant="body1" sx={{ fontWeight: "bold" }}>
+                        Listening... Speak now.
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Answer as you'd in a real interview: be concise, structure your response (Situation, Task, Action, Result), and speak clearly.
+                      </Typography>
+                    </Box>
+                    <Box sx={{ ml: 2, display: 'flex', alignItems: 'center' }}>
+                      {autoSubmitCountdown > 0 ? (
+                        <Typography variant="h6" color="primary">{autoSubmitCountdown}s</Typography>
+                      ) : null}
+                    </Box>
                   </Box>
                 </Alert>
               )}
@@ -645,6 +784,16 @@ function Dashboard() {
                     {userTranscription}
                   </Typography>
                 </Paper>
+              )}
+              {userTranscription && isListening && (
+                <Box sx={{ mt: 2, display: 'flex', gap: 1 }}>
+                  <Button variant="contained" color="primary" onClick={submitCurrentAnswer}>
+                    Submit Answer
+                  </Button>
+                  <Button variant="outlined" color="secondary" onClick={skipQuestion} startIcon={<SkipIcon />}>
+                    Skip Question
+                  </Button>
+                </Box>
               )}
               
           {showManualInput && (
@@ -818,6 +967,30 @@ function Dashboard() {
                   <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", mb: 2 }}>
                     {detailedFeedback.detailedAnalysis}
                   </Typography>
+                  {/* Conversation display */}
+                  {(detailedFeedback.conversation || []).length > 0 && (
+                    <Box sx={{ mb: 2 }}>
+                      <Typography variant="h6" gutterBottom>
+                        💬 Conversation
+                      </Typography>
+                      {(detailedFeedback.conversation || []).map((item, idx) => (
+                        <Box key={idx} sx={{ mb: 2 }}>
+                          <Paper sx={{ p: 2, backgroundColor: "#e3f2fd", mb: 1 }}>
+                            <Typography variant="subtitle2" color="primary">
+                              Question {idx + 1}
+                            </Typography>
+                            <Typography variant="body2">{item.question}</Typography>
+                          </Paper>
+                          <Paper sx={{ p: 2, backgroundColor: "#e8f5e8" }}>
+                            <Typography variant="subtitle2" color="success.main">
+                              Your Answer
+                            </Typography>
+                            <Typography variant="body2">{item.answer || "No answer provided"}</Typography>
+                          </Paper>
+                        </Box>
+                      ))}
+                    </Box>
+                  )}
                   
                   <Grid container spacing={2}>
                     <Grid size={{ xs: 12, md: 4 }}>
@@ -960,39 +1133,113 @@ function Dashboard() {
                       </Paper>
                     </Grid>
                     
-                    {(analytics.pastFeedback || []).length > 0 && (
+                    {(analytics.pastInterviews || analytics.pastFeedback || []).length > 0 && (
                       <Grid size={12}>
                         <Paper sx={{ p: 2, backgroundColor: "#f3e5f5" }}>
                           <Typography variant="h6" gutterBottom>
                             📚 Past Interview History
                           </Typography>
-                          {(analytics.pastFeedback || []).map((interview, idx) => (
-                            <Card key={idx} sx={{ mb: 2, cursor: "pointer" }} onClick={() => setSelectedInterview(interview)}>
-                              <CardContent>
-                                <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                                  <Box>
-                                    <Typography variant="h6">
-                                      {interview.role} - {interview.duration} minutes
-                                    </Typography>
-                                    <Typography variant="body2" color="text.secondary">
-                                      Date: {interview.date}
-                                    </Typography>
-                                    {interview.totalScore && (
-                                      <Chip 
-                                        label={`Score: ${interview.totalScore}/100`} 
-                                        color="primary" 
-                                        size="small"
-                                        sx={{ mt: 1 }}
-                                      />
-                                    )}
-                                  </Box>
-                                  <Button variant="outlined" size="small">
-                                    View Details
-                                  </Button>
-                                </Box>
-                              </CardContent>
-                            </Card>
-                          ))}
+                          {/* Controls */}
+                          <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap', mb: 2 }}>
+                            <Box>
+                              <Typography variant="caption" color="text.secondary">Sort By</Typography>
+                              <select
+                                value={historySortKey}
+                                onChange={e => setHistorySortKey(e.target.value)}
+                                style={{ marginLeft: 8 }}
+                              >
+                                <option value="date">Date</option>
+                                <option value="score">Score</option>
+                                <option value="duration">Duration</option>
+                              </select>
+                              <select
+                                value={historySortOrder}
+                                onChange={e => setHistorySortOrder(e.target.value)}
+                                style={{ marginLeft: 8 }}
+                              >
+                                <option value="desc">Desc</option>
+                                <option value="asc">Asc</option>
+                              </select>
+                            </Box>
+                            <Box>
+                              <Typography variant="caption" color="text.secondary">Filter by Role</Typography>
+                              <input
+                                type="text"
+                                placeholder="e.g., Java Developer"
+                                value={historyFilterRole}
+                                onChange={e => setHistoryFilterRole(e.target.value)}
+                                style={{ marginLeft: 8, padding: 6, border: '1px solid #ccc', borderRadius: 4 }}
+                              />
+                            </Box>
+                          </Box>
+                          {(() => {
+                            const list = (analytics.pastInterviews || analytics.pastFeedback || []).slice();
+                            // filter
+                            const filtered = historyFilterRole
+                              ? list.filter(x => String(x.role||'').toLowerCase().includes(historyFilterRole.toLowerCase()))
+                              : list;
+                            // sort
+                            const sorted = filtered.sort((a,b) => {
+                              let av, bv;
+                              if (historySortKey === 'score') {
+                                av = a.totalScore || 0; bv = b.totalScore || 0;
+                              } else if (historySortKey === 'duration') {
+                                av = a.duration || 0; bv = b.duration || 0;
+                              } else {
+                                av = new Date(a.date || a.timestamp || 0).getTime();
+                                bv = new Date(b.date || b.timestamp || 0).getTime();
+                              }
+                              return historySortOrder === 'asc' ? av - bv : bv - av;
+                            });
+                            return (
+                              <>
+                                {sorted.map((interview, idx) => (
+                                  <Card key={idx} sx={{ mb: 2, cursor: "pointer" }} onClick={() => setSelectedInterview(interview)}>
+                                    <CardContent>
+                                      <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                                        <Box>
+                                          <Typography variant="h6">
+                                            {interview.role} - {interview.duration} minutes
+                                          </Typography>
+                                          <Typography variant="body2" color="text.secondary">
+                                            Date: {interview.date || interview.timestamp || ''}
+                                          </Typography>
+                                          {interview.totalScore && (
+                                            <Chip 
+                                              label={`Score: ${interview.totalScore}/100`} 
+                                              color="primary" 
+                                              size="small"
+                                              sx={{ mt: 1 }}
+                                            />
+                                          )}
+                                        </Box>
+                                        <Button variant="outlined" size="small">
+                                          View Details
+                                        </Button>
+                                      </Box>
+                                      {/* Resume Highlights & Suggestions preview */}
+                                      {(interview.resumeSummary || (interview.improvements && interview.improvements.length)) && (
+                                        <Box sx={{ mt: 2 }}>
+                                          {interview.resumeSummary && (
+                                            <Typography variant="body2" sx={{ mb: 1 }}>
+                                              <strong>Highlights:</strong> {String(interview.resumeSummary).slice(0, 160)}{String(interview.resumeSummary).length > 160 ? '…' : ''}
+                                            </Typography>
+                                          )}
+                                          {(interview.improvements && interview.improvements.length > 0) && (
+                                            <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                                              {interview.improvements.slice(0, 3).map((s, i) => (
+                                                <Chip key={i} label={s} color="warning" size="small" variant="outlined" />
+                                              ))}
+                                            </Box>
+                                          )}
+                                        </Box>
+                                      )}
+                                    </CardContent>
+                                  </Card>
+                                ))}
+                              </>
+                            );
+                          })()}
                         </Paper>
                       </Grid>
                     )}
@@ -1015,10 +1262,11 @@ function Dashboard() {
           fullWidth
         >
           <DialogTitle>
-            <Typography variant="h5">
+            {/* Avoid nesting heading tags: DialogTitle defaults to an h2 element, so render inner typography as a div */}
+            <Typography variant="h5" component="div">
               📋 Interview Details - {selectedInterview?.role}
             </Typography>
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="body2" color="text.secondary" component="div">
               {selectedInterview?.date} • {selectedInterview?.duration} minutes
               {selectedInterview?.totalScore && ` • Score: ${selectedInterview.totalScore}/100`}
             </Typography>
@@ -1026,6 +1274,33 @@ function Dashboard() {
           <DialogContent>
             {selectedInterview && (
               <Box>
+                {/* Resume Highlights and Suggestions */}
+                {(selectedInterview.resumeSummary || (selectedInterview.improvements && selectedInterview.improvements.length)) && (
+                  <Box sx={{ mb: 3 }}>
+                    {selectedInterview.resumeSummary && (
+                      <Paper sx={{ p: 2, backgroundColor: "#f8f9fa", mb: 2 }}>
+                        <Typography variant="h6" gutterBottom>
+                          📄 Resume Highlights
+                        </Typography>
+                        <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
+                          {selectedInterview.resumeSummary}
+                        </Typography>
+                      </Paper>
+                    )}
+                    {(selectedInterview.improvements && selectedInterview.improvements.length > 0) && (
+                      <Paper sx={{ p: 2, backgroundColor: "#fff3e0" }}>
+                        <Typography variant="h6" gutterBottom>
+                          💡 Improvement Suggestions
+                        </Typography>
+                        <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
+                          {selectedInterview.improvements.map((s, idx) => (
+                            <Chip key={idx} label={s} color="warning" variant="outlined" />
+                          ))}
+                        </Box>
+                      </Paper>
+                    )}
+                  </Box>
+                )}
                 {/* Score Breakdown */}
                 {selectedInterview.scores && (
                   <Box sx={{ mb: 3 }}>
@@ -1051,30 +1326,51 @@ function Dashboard() {
                 
                 <Divider sx={{ my: 2 }} />
                 
-                {/* Questions and Answers */}
+                {/* Questions and Answers - prefer conversation array if present */}
                 <Typography variant="h6" gutterBottom>
                   💬 Interview Conversation
                 </Typography>
-                {(selectedInterview?.questions || []).map((question, idx) => (
-                  <Box key={idx} sx={{ mb: 3 }}>
-                    <Paper sx={{ p: 2, backgroundColor: "#e3f2fd", mb: 1 }}>
-                      <Typography variant="subtitle2" color="primary">
-                        Question {idx + 1}:
-                      </Typography>
-                      <Typography variant="body1">
-                        {question}
-                      </Typography>
-                    </Paper>
-                    <Paper sx={{ p: 2, backgroundColor: "#e8f5e8" }}>
-                      <Typography variant="subtitle2" color="success.main">
-                        Your Answer:
-                      </Typography>
-                      <Typography variant="body1">
-                        {selectedInterview.answers?.[idx] || "No answer provided"}
-                      </Typography>
-                    </Paper>
-                  </Box>
-                ))}
+                {(selectedInterview?.conversation || []).length > 0
+                  ? selectedInterview.conversation.map((item, idx) => (
+                      <Box key={idx} sx={{ mb: 3 }}>
+                        <Paper sx={{ p: 2, backgroundColor: "#e3f2fd", mb: 1 }}>
+                          <Typography variant="subtitle2" color="primary">
+                            Question {idx + 1}:
+                          </Typography>
+                          <Typography variant="body1">
+                            {item.question}
+                          </Typography>
+                        </Paper>
+                        <Paper sx={{ p: 2, backgroundColor: "#e8f5e8" }}>
+                          <Typography variant="subtitle2" color="success.main">
+                            Your Answer:
+                          </Typography>
+                          <Typography variant="body1">
+                            {item.answer || "No answer provided"}
+                          </Typography>
+                        </Paper>
+                      </Box>
+                    ))
+                  : (selectedInterview?.questions || []).map((question, idx) => (
+                      <Box key={idx} sx={{ mb: 3 }}>
+                        <Paper sx={{ p: 2, backgroundColor: "#e3f2fd", mb: 1 }}>
+                          <Typography variant="subtitle2" color="primary">
+                            Question {idx + 1}:
+                          </Typography>
+                          <Typography variant="body1">
+                            {question}
+                          </Typography>
+                        </Paper>
+                        <Paper sx={{ p: 2, backgroundColor: "#e8f5e8" }}>
+                          <Typography variant="subtitle2" color="success.main">
+                            Your Answer:
+                          </Typography>
+                          <Typography variant="body1">
+                            {selectedInterview.answers?.[idx] || "No answer provided"}
+                          </Typography>
+                        </Paper>
+                      </Box>
+                    ))}
                 
                 {/* Feedback */}
                 {selectedInterview.feedback && (
