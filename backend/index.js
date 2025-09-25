@@ -337,6 +337,8 @@ app.get("/api/userAnalytics", async (req, res) => {
         date: data.timestamp.toDate().toISOString().split('T')[0],
         role: data.role || "",
         interviewType: data.interviewType || "",
+        duration: data.duration || 0,
+        totalScore: (data.totalScore !== undefined && data.totalScore !== null) ? data.totalScore : (data.feedback?.totalScore || 0),
         feedback: data.feedback?.feedback || "",
         strengths: data.feedback?.strengths || [],
         improvements: data.feedback?.improvements || [],
@@ -387,39 +389,36 @@ app.post("/api/feedback", async (req, res) => {
     const { resumeSummary, interviewForm, questions, userAnswers, feedback, userId, uid } = req.body;
     const effectiveUserId = userId || uid;
 
-    // Create a prompt for Ollama to generate interview feedback with scoring
-    const prompt = `
-    You are an expert interview coach. Analyze the following interview responses and provide constructive feedback.
+  // Create a prompt for Ollama to generate interview feedback with scoring.
+  // IMPORTANT: Instruct the model to base feedback ONLY on the QUESTIONS AND ANSWERS
+  // provided (ignore the resume). Return a single JSON object with these keys:
+  // {
+  //   "strengths": [string],
+  //   "improvements": [string],
+  //   "recommendations": [string],
+  //   "technicalKnowledge": number (0-10),
+  //   "problemSolving": number (0-10),
+  //   "communication": number (0-10),
+  //   "totalScore": number (0-30),
+  //   "detailedAnalysis": string
+  // }
+  // Do not repeat sections; keep arrays concise (3-6 items). Base all scoring
+  // and recommendations only on the candidate's answers to the interview questions.
+  const prompt = `
+  You are an expert interview coach. Analyze the following QUESTIONS AND ANSWERS and provide constructive feedback.
 
-    RESUME SUMMARY:
-    ${resumeSummary}
+  NOTE: Ignore the resume and base all feedback and scoring ONLY on the candidate's answers below.
 
-    JOB ROLE: ${interviewForm.role}
-    INTERVIEW TYPE: ${interviewForm.interviewType}
+  JOB ROLE: ${interviewForm.role}
+  INTERVIEW TYPE: ${interviewForm.interviewType}
 
-    QUESTIONS AND ANSWERS:
-    ${questions.map((q, i) => `Q: ${q}\nA: ${userAnswers[i] || "No answer provided"}`).join('\n\n')}
+  QUESTIONS AND ANSWERS:
+  ${questions.map((q, i) => `Q: ${q}\nA: ${userAnswers[i] || "No answer provided"}`).join('\n\n')}
 
-    Provide specific, actionable feedback on the candidate's responses. Include:
-    1. Strengths
-    2. Areas for improvement
-    3. Specific recommendations for better answers
-    4. Improvement suggestions for future interviews
+  Return a single JSON object only, exactly with these keys: strengths (array of strings), improvements (array of strings), recommendations (array of strings), technicalKnowledge (integer 0-10), problemSolving (integer 0-10), communication (integer 0-10), totalScore (integer 0-30), detailedAnalysis (string).
 
-    Also, score the candidate on a scale of 1-10 for each of these categories:
-    - technicalKnowledge: Technical expertise and knowledge relevant to the role
-    - problemSolving: Ability to analyze and solve problems
-    - communication: Clarity and effectiveness of communication
-    - experienceRelevance: Relevance of past experience to the role
-    - industryKnowledge: Understanding of the industry
-    - culturalFit: Alignment with company culture
-    - confidence: Level of confidence in responses
-    - presentation: Overall presentation and professionalism
-    - behavior: Professional behavior and interpersonal skills
-    - overallImpression: Overall impression as a candidate
-
-    
-    `;
+  Keep arrays short (3-6 concise bullets). Do not include any duplicate sections or repeat the same content twice. If the candidate skipped questions or provided very short answers, reflect that in the scores.
+  `;
 
     const ollamaResponse = await withOllama(() => runModelCall({
       model: MODEL_NAME,
@@ -427,56 +426,75 @@ app.post("/api/feedback", async (req, res) => {
     }));
 
     let feedbackData = {};
-    try {
-      // Try to parse the response as JSON
-      const responseText = ollamaResponse.message.content.trim();
+    const responseText = (ollamaResponse.message.content || '').trim();
 
-      // First try to parse the entire response
+    // JSON repair helper: attempt to clean common formatting mistakes
+    const tryRepairAndParse = (text) => {
+      if (!text || !text.trim()) return null;
+      // Strip markdown fences/backticks
+      let s = text.replace(/```[\s\S]*?```/g, match => match.replace(/```/g, ''));
+      s = s.replace(/`/g, '');
+      // Extract the first object-like substring
+      const objMatch = s.match(/\{[\s\S]*\}/);
+      const candidate = objMatch ? objMatch[0] : s;
+      // Clean common issues
+      let cleaned = candidate
+        .replace(/(\w+)\s*:/g, '"$1":') // Quote property names
+        .replace(/([\{,\s])'([^']*)'/g, '$1"$2"') // single quotes to double when safe
+        .replace(/\,\s*([}\]])/g, '$1') // remove trailing commas
+        .replace(/\r?\n/g, ' ') // remove newlines
+        .replace(/\s+/g, ' ')
+        .trim();
       try {
-        feedbackData = JSON.parse(responseText);
+        return JSON.parse(cleaned);
       } catch (e) {
-        // If that fails, try to extract JSON using regex
-        const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          // Clean up the JSON string
-          let cleanedJson = jsonMatch[0]
-            .replace(/(\w+)\s*:/g, '"$1":') // Quote property names
-            .replace(/'/g, '"')               // Replace single quotes with double quotes
-            .replace(/,(\s*[}\]])/g, '$1')   // Remove trailing commas
-            .replace(/\n/g, ' ')              // Remove newlines
-            .replace(/\r/g, ' ');             // Remove carriage returns
-          try {
-            feedbackData = JSON.parse(cleanedJson);
-          } catch (jsonErr) {
-            // Fallback to text feedback; scoring will be computed heuristically below
-            feedbackData = {
-              feedback: responseText,
-              strengths: [],
-              improvements: [],
-              recommendations: []
-            };
-          }
-        } else {
-          // If not JSON, use the raw text as feedback (scores computed later)
-          feedbackData = {
-            feedback: responseText,
-            strengths: [],
-            improvements: [],
-            recommendations: []
-          };
+        return null;
+      }
+    };
+
+    // Try parsing original response, then repaired, then retry the model a couple times asking for strict JSON
+    const maxRetries = 2;
+    let parsed = null;
+    try {
+      try {
+        parsed = JSON.parse(responseText);
+      } catch (e) {
+        // try repair-and-parse
+        parsed = tryRepairAndParse(responseText);
+      }
+
+      let attempts = 0;
+      while ((!parsed || typeof parsed !== 'object') && attempts < maxRetries) {
+        attempts++;
+        // Ask the model to convert its previous output into strict JSON following the required schema
+        const repairPrompt = `You previously generated this output: '''\n${responseText}\n'''\n\nPlease convert that output into a single VALID JSON object with these keys exactly: strengths (array of short strings), improvements (array of short strings), recommendations (array of short strings), technicalKnowledge (integer 0-10), problemSolving (integer 0-10), communication (integer 0-10), totalScore (integer 0-30), detailedAnalysis (string). Return only the JSON object and nothing else.`;
+        const repairResp = await withOllama(() => runModelCall({ model: MODEL_NAME, messages: [{ role: 'user', content: repairPrompt }] }));
+        const repairText = (repairResp.message.content || '').trim();
+        parsed = tryRepairAndParse(repairText) || parsed;
+        // if still not parsed, set responseText to repairText for next attempt
+        if (!parsed) {
+          // update for next loop
+          // eslint-disable-next-line no-unused-vars
+          responseText = repairText;
         }
       }
     } catch (parseError) {
-      console.error("Error parsing feedback JSON:", parseError);
+      console.error('Error parsing/repairing feedback JSON:', parseError);
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      feedbackData = parsed;
+    } else {
+      // fallback to raw text
       feedbackData = {
-        feedback: ollamaResponse.message.content,
+        feedback: responseText || ollamaResponse.message.content || '',
         strengths: [],
         improvements: [],
         recommendations: []
       };
     }
 
-    // Heuristic scoring if missing or incomplete (based on answers length, diversity, and presence of keywords)
+  // Heuristic scoring if missing or incomplete (based on answers length, diversity, and presence of keywords)
     const defaultScores = {
       technicalKnowledge: 0,
       problemSolving: 0,
@@ -529,30 +547,33 @@ app.post("/api/feedback", async (req, res) => {
     const computed = {
       technicalKnowledge: Math.round(clamp01((techScore/10*0.5) + relAvg*0.5) * 10),
       problemSolving: Math.round(clamp01((lenScore/10*0.4) + relAvg*0.6) * 10),
-      communication: Math.round(clamp01((commScore/10*0.6) + answeredRatio*0.4) * 10),
-      experienceRelevance: Math.round(clamp01((hasTechWords?0.7:0.5) * 0.6 + relAvg*0.4) * 10),
-      industryKnowledge: Math.round(clamp01((hasTechWords?0.6:0.4) * 0.5 + answeredRatio*0.5) * 10),
-      culturalFit: Math.round(clamp01((hasBehaviorWords?0.7:0.5) * 0.6 + answeredRatio*0.4) * 10),
-      confidence: Math.round(clamp01((avgLen/200) * 0.6 + answeredRatio*0.4) * 10),
-      presentation: Math.round(clamp01((avgLen/180) * 0.6 + answeredRatio*0.4) * 10),
-      behavior: Math.round(clamp01((behaviorScore/10*0.6) + answeredRatio*0.4) * 10),
-      overallImpression: 0 // fill below
+      communication: Math.round(clamp01((commScore/10*0.6) + answeredRatio*0.4) * 10)
     };
 
-    // Merge provided scores with computed only when missing or zero
-    Object.keys(computed).forEach(k => {
-      if (!scores[k] || scores[k] <= 0) scores[k] = computed[k];
-    });
-    // Overall impression as weighted mean
-    const categories = [
-      'technicalKnowledge','problemSolving','communication','experienceRelevance','industryKnowledge','culturalFit','confidence','presentation','behavior'
-    ];
-    const overall = Math.round(categories.reduce((s,k)=>s+(scores[k]||0),0) / categories.length);
-    scores.overallImpression = scores.overallImpression && scores.overallImpression>0 ? scores.overallImpression : overall;
-    const totalScore = Math.max(0, Math.min(100, Math.round(categories.reduce((s,k)=>s+(scores[k]||0),0) * (100/(categories.length*10)))));
+    // Use computed three-category scores unless model provided explicit values
+    const normalizedScores = {
+      technicalKnowledge: (feedbackData.technicalKnowledge && Number(feedbackData.technicalKnowledge) >= 0) ? Number(feedbackData.technicalKnowledge) : computed.technicalKnowledge,
+      problemSolving: (feedbackData.problemSolving && Number(feedbackData.problemSolving) >= 0) ? Number(feedbackData.problemSolving) : computed.problemSolving,
+      communication: (feedbackData.communication && Number(feedbackData.communication) >= 0) ? Number(feedbackData.communication) : computed.communication
+    };
 
-    feedbackData.scores = scores;
-    feedbackData.totalScore = feedbackData.totalScore || totalScore;
+    // Clamp 0-10
+    Object.keys(normalizedScores).forEach(k => {
+      normalizedScores[k] = Math.max(0, Math.min(10, Math.round(normalizedScores[k])));
+    });
+
+    const total30 = normalizedScores.technicalKnowledge + normalizedScores.problemSolving + normalizedScores.communication;
+
+    // Deduplicate arrays if model returned duplicates
+    const dedupe = (arr) => Array.from(new Set((arr || []).map(s => String(s).trim()).filter(Boolean))).slice(0, 10);
+
+    feedbackData.strengths = dedupe(feedbackData.strengths || []);
+    feedbackData.improvements = dedupe(feedbackData.improvements || []);
+    feedbackData.recommendations = dedupe(feedbackData.recommendations || []);
+    feedbackData.technicalKnowledge = normalizedScores.technicalKnowledge;
+    feedbackData.problemSolving = normalizedScores.problemSolving;
+    feedbackData.communication = normalizedScores.communication;
+    feedbackData.totalScore = total30;
 
     // Build conversation array
     const conversation = (questions || []).map((q, i) => ({
@@ -593,7 +614,11 @@ app.post("/api/feedback", async (req, res) => {
           userAnswers,
           conversation,
           feedback: feedbackData,
-          scores: feedbackData.scores || {},
+          scores: {
+            technicalKnowledge: feedbackData.technicalKnowledge,
+            problemSolving: feedbackData.problemSolving,
+            communication: feedbackData.communication
+          },
           totalScore: feedbackData.totalScore || 0,
           feedbackFile: outPath
         };

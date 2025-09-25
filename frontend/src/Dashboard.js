@@ -927,12 +927,33 @@ function Dashboard() {
               <Typography variant="h5" gutterBottom color="primary">
                 🤖 AI Feedback
               </Typography>
-              
+              {/* Scores summary */}
+              {detailedFeedback && (
+                <Box sx={{ mb: 2, display: 'flex', gap: 2, alignItems: 'center' }}>
+                  <Paper sx={{ p: 2, backgroundColor: '#e8f5e8', textAlign: 'center' }}>
+                    <Typography variant="subtitle2">Technical</Typography>
+                    <Typography variant="h5" color="primary">{detailedFeedback.scores?.technicalKnowledge ?? detailedFeedback.technicalKnowledge ?? '-'}/10</Typography>
+                  </Paper>
+                  <Paper sx={{ p: 2, backgroundColor: '#fff3e0', textAlign: 'center' }}>
+                    <Typography variant="subtitle2">Problem Solving</Typography>
+                    <Typography variant="h5" color="primary">{detailedFeedback.scores?.problemSolving ?? detailedFeedback.problemSolving ?? '-'}/10</Typography>
+                  </Paper>
+                  <Paper sx={{ p: 2, backgroundColor: '#e3f2fd', textAlign: 'center' }}>
+                    <Typography variant="subtitle2">Communication</Typography>
+                    <Typography variant="h5" color="primary">{detailedFeedback.scores?.communication ?? detailedFeedback.communication ?? '-'}/10</Typography>
+                  </Paper>
+                  <Paper sx={{ p: 2, backgroundColor: '#e8f5e8', textAlign: 'center', marginLeft: 'auto' }}>
+                    <Typography variant="subtitle2">Total</Typography>
+                    <Typography variant="h4" color="primary">{detailedFeedback.totalScore ?? 0}/30</Typography>
+                  </Paper>
+                </Box>
+              )}
+
               {detailedFeedback && (
                 <Box sx={{ mb: 3 }}>
                   <Paper sx={{ p: 2, backgroundColor: "#e8f5e8", mb: 2 }}>
-                    <Typography variant="h4" color="primary" align="center">
-                      Score: {detailedFeedback.totalScore}/100
+                    <Typography variant="h6" color="primary" align="center">
+                      Detailed Analysis & Summary
                     </Typography>
                   </Paper>
                   
@@ -1199,19 +1220,17 @@ function Dashboard() {
                                       <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                                         <Box>
                                           <Typography variant="h6">
-                                            {interview.role} - {interview.duration} minutes
+                                            {interview.role} - {(interview.duration !== undefined && interview.duration !== null) ? interview.duration : 'N/A'} minutes
                                           </Typography>
                                           <Typography variant="body2" color="text.secondary">
                                             Date: {interview.date || interview.timestamp || ''}
                                           </Typography>
-                                          {interview.totalScore && (
-                                            <Chip 
-                                              label={`Score: ${interview.totalScore}/100`} 
-                                              color="primary" 
-                                              size="small"
-                                              sx={{ mt: 1 }}
-                                            />
-                                          )}
+                                          <Chip
+                                            label={`Score: ${interview.totalScore ?? 0}/100`}
+                                            color="primary"
+                                            size="small"
+                                            sx={{ mt: 1 }}
+                                          />
                                         </Box>
                                         <Button variant="outlined" size="small">
                                           View Details
@@ -1267,8 +1286,7 @@ function Dashboard() {
               📋 Interview Details - {selectedInterview?.role}
             </Typography>
             <Typography variant="body2" color="text.secondary" component="div">
-              {selectedInterview?.date} • {selectedInterview?.duration} minutes
-              {selectedInterview?.totalScore && ` • Score: ${selectedInterview.totalScore}/100`}
+              {selectedInterview?.date} • {selectedInterview?.duration ?? 'N/A'} minutes • Score: {selectedInterview?.totalScore ?? 0}/100
             </Typography>
           </DialogTitle>
           <DialogContent>
